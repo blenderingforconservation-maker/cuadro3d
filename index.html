@@ -22,8 +22,16 @@
             rotacionInicial: "0 0 0",
 
             // ===== Velocidad de Animación Fluida (60 FPS) =====
-            velocidadAnimacion: 1.0,
-            velocidadGiroRespaldo: 0.95,
+            // 1.0 = velocidad original del GLB. Menor = gira más lento.
+            velocidadAnimacion: 0.6,
+            velocidadGiroRespaldo: 0.55,
+
+            // ===== Modelo fijo en el espacio (explorar caminando) =====
+            // false = el usuario no puede girar el modelo con el dedo; lo explora moviéndose.
+            permitirGiroTactil: false,
+            // Usa el giroscopio para mantener el modelo en su sitio cuando la foto sale de cuadro.
+            anclajeGiroscopio: true,
+            tiempoRetencionGiroscopioMs: 10000,
 
             // ===== Acabado Negro Metalizado para el Tribal =====
             tribalColorHex: 0x101216,
@@ -1262,6 +1270,7 @@
                 };
 
                 window.addEventListener('pointerdown', (e) => {
+                    if (!window.ficha.permitirGiroTactil) return;
                     if (this.estado === 'OCULTO' || esElementoUI(e.target)) return;
                     const ahora = performance.now();
                     if (ahora - ultimoTap < 280) {
@@ -1293,10 +1302,69 @@
                 window.addEventListener('pointercancel', () => { arrastrando = false; }, { passive: true });
 
                 // ============================================================
+                // GIROSCOPIO: MANTIENE EL MODELO FIJO CUANDO LA FOTO SALE DE CUADRO
+                // ============================================================
+                // Orientación de la cámara trasera en el mundo (misma convención que
+                // DeviceOrientationControls de three.js).
+                this.qDispositivo = new THREE.Quaternion();
+                this.giroDisponible = false;
+                this.anclajeGiroActivo = false;
+                this._qCamPerdida = new THREE.Quaternion();
+                this._posPerdida = new THREE.Vector3();
+                this._quatPerdida = new THREE.Quaternion();
+                this._qDelta = new THREE.Quaternion();
+
+                const ejeZ = new THREE.Vector3(0, 0, 1);
+                const eulerOri = new THREE.Euler();
+                const qPantalla = new THREE.Quaternion();
+                const qAjuste = new THREE.Quaternion(-Math.sqrt(0.5), 0, 0, Math.sqrt(0.5));
+
+                const alCambiarOrientacion = (e) => {
+                    if (e.alpha == null || e.beta == null || e.gamma == null) return;
+                    const d2r = THREE.MathUtils.degToRad;
+                    const anguloPantalla = (screen.orientation && typeof screen.orientation.angle === 'number')
+                        ? screen.orientation.angle
+                        : (window.orientation || 0);
+                    eulerOri.set(d2r(e.beta), d2r(e.alpha), -d2r(e.gamma), 'YXZ');
+                    this.qDispositivo.setFromEuler(eulerOri);
+                    this.qDispositivo.multiply(qAjuste);
+                    this.qDispositivo.multiply(qPantalla.setFromAxisAngle(ejeZ, -d2r(anguloPantalla)));
+                    this.giroDisponible = true;
+                };
+
+                // Hay que pedir un toque solo si el navegador exige permiso (iOS) y aún no llegan datos.
+                this.giroPuedePedirPermiso = false;
+                Object.defineProperty(this, 'giroNecesitaPermiso', {
+                    get: () => this.giroPuedePedirPermiso && !this.giroDisponible
+                });
+                if (window.ficha.anclajeGiroscopio && window.DeviceOrientationEvent) {
+                    // Android y la mayoría de navegadores entregan datos sin pedir permiso.
+                    window.addEventListener('deviceorientation', alCambiarOrientacion);
+
+                    if (typeof DeviceOrientationEvent.requestPermission === 'function') {
+                        // iOS: el permiso solo se puede pedir tras un toque del usuario.
+                        this.giroPuedePedirPermiso = true;
+                        const pedirPermisoGiro = () => {
+                            window.removeEventListener('touchend', pedirPermisoGiro);
+                            window.removeEventListener('click', pedirPermisoGiro);
+                            if (this.giroDisponible) return;
+                            DeviceOrientationEvent.requestPermission().then((r) => {
+                                if (r === 'granted') {
+                                    window.addEventListener('deviceorientation', alCambiarOrientacion);
+                                }
+                            }).catch(() => {});
+                        };
+                        window.addEventListener('touchend', pedirPermisoGiro);
+                        window.addEventListener('click', pedirPermisoGiro);
+                    }
+                }
+
+                // ============================================================
                 // ACTIVACIÓN EXCLUSIVA POR RASTREO DE CÁMARA (MINDAR)
                 // ============================================================
                 this.activarTarget = () => {
                     this.rastreandoEnVivo = true;
+                    this.anclajeGiroActivo = false;
                     this.anclaObj.visible = true;
 
                     if (this.mixer && this.actions.length > 0) {
@@ -1320,9 +1388,9 @@
                         statusPill.classList.add('activo');
                     }
                     if (estadoUI) {
-                        estadoUI.textContent = "Conectado · Explorable 360°";
+                        estadoUI.textContent = "Anclado · Camina para explorar";
                     }
-                    if (window.mostrarHintExploracionUI) window.mostrarHintExploracionUI();
+                    if (window.mostrarHintExploracionUI) window.mostrarHintExploracionUI(this.giroNecesitaPermiso);
                 };
 
                 this.perderTarget = () => {
@@ -1331,6 +1399,14 @@
                     if (this.estado !== 'OCULTO') {
                         this.estado = 'RETENCION';
                         this.tiempoPerdidaInicio = performance.now();
+
+                        // Congelar la pose del modelo respecto al mundo usando el giroscopio
+                        this.anclajeGiroActivo = !!(window.ficha.anclajeGiroscopio && this.giroDisponible && this.poseInicializada);
+                        if (this.anclajeGiroActivo) {
+                            this._qCamPerdida.copy(this.qDispositivo);
+                            this._posPerdida.copy(this.anclaObj.position);
+                            this._quatPerdida.copy(this.anclaObj.quaternion);
+                        }
                         if (statusPill) {
                             statusPill.classList.remove('activo');
                             statusPill.classList.add('retencion');
@@ -1454,9 +1530,17 @@
                     }
                 } else if (this.estado === 'RETENCION') {
                     const transcurrido = performance.now() - this.tiempoPerdidaInicio;
-                    const maxRetencion = window.ficha.tiempoRetencionPerdidaMs || 5000;
+                    const maxRetencion = this.anclajeGiroActivo
+                        ? (window.ficha.tiempoRetencionGiroscopioMs || 10000)
+                        : (window.ficha.tiempoRetencionPerdidaMs || 5000);
 
-                    this.anclaObj.position.y += Math.sin(this.relojPulso * 2.5) * 0.00025;
+                    // Compensar el giro del teléfono para que el modelo siga en su sitio:
+                    // pose_cámara(t) = inv(qCam(t)) * qCam(pérdida) * pose_cámara(pérdida)
+                    if (this.anclajeGiroActivo && this.giroDisponible) {
+                        this._qDelta.copy(this.qDispositivo).invert().multiply(this._qCamPerdida);
+                        this.anclaObj.position.copy(this._posPerdida).applyQuaternion(this._qDelta);
+                        this.anclaObj.quaternion.copy(this._qDelta).multiply(this._quatPerdida);
+                    }
 
                     if (transcurrido >= maxRetencion) {
                         this.estado = 'DESMATERIALIZANDO';
@@ -1533,7 +1617,7 @@
     </div>
 
     <!-- PÍLDORA SUTIL DE GESTOS 360° -->
-    <div id="hintExploracion">Arrastra para girar 360° · Muévete para explorar · Doble toque centra</div>
+    <div id="hintExploracion">Camina alrededor para explorar el modelo</div>
 
     <!-- DOCK DE CAPTURA FUTURISTA SEMITRANSPARENTE CON ICONOS ABSTRACTOS -->
     <div class="contenedor-controles">
@@ -1682,8 +1766,11 @@
             let timeoutOcultarUI = null;
             let timeoutHint = null;
 
-            window.mostrarHintExploracionUI = () => {
+            window.mostrarHintExploracionUI = (pedirToque) => {
                 clearTimeout(timeoutHint);
+                hintExploracion.textContent = pedirToque
+                    ? "Toca la pantalla una vez para fijar el modelo · Luego camina alrededor"
+                    : "Camina alrededor para explorar el modelo";
                 hintExploracion.classList.add("visible");
                 timeoutHint = setTimeout(() => {
                     hintExploracion.classList.remove("visible");
