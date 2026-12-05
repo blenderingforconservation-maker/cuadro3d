@@ -1,0 +1,1942 @@
+<!DOCTYPE html>
+<html lang="es">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+    <meta name="theme-color" content="#05070d">
+    <title>Experiencia AR — Tori Mask (Guerrero Demonio)</title>
+
+    <!-- ===================================================== -->
+    <!-- 1. CONFIGURACIÓN Y GESTOR DE CÁMARA A PRUEBA DE FALLOS-->
+    <!-- ===================================================== -->
+    <script>
+        window.ficha = {
+            modelo: "./models/giro-torimask-opt.glb",
+            marcadorMind: "./targets/foto_enmarcada.mind",
+            instagramUrl: "https://www.instagram.com/asteroidae9999/?hl=en",
+            titulo: "Guerrero Demonio",
+
+            // Tamaño único fijo: triple del tamaño base (1.85 x 3 = 5.55)
+            escala: 5.55,
+            rotacionInicial: "0 0 0",
+
+            // ===== Velocidad de Animación Fluida (60 FPS) =====
+            velocidadAnimacion: 1.0,
+            velocidadGiroRespaldo: 0.95,
+
+            // ===== Acabado Negro Metalizado para el Tribal =====
+            tribalColorHex: 0x101216,
+            tribalMetalness: 0.85,
+            tribalRoughness: 0.22,
+
+            // ===== Estabilidad de Seguimiento y Materialización =====
+            tiempoRetencionPerdidaMs: 5000,
+            duracionMaterializacionMs: 900,
+            duracionDesmaterializacionMs: 380,
+            suavizadoPose: 25.0,
+
+            // ===== Calidad de Captura Multimedia =====
+            calidadFotoJPEG: 0.92,
+            bitrateVideo: 10000000,
+            fpsVideo: 30,
+            maxDuracionVideoSeg: 60,
+
+            // ===== Optimización de Cámara y GPU Móvil =====
+            camara: { width: 1280, height: 720 },
+            viewerPixelRatioMax: 1.5
+        };
+
+        window.modoCamaraActual = "environment";
+        window.__streamCamaraAR = null;
+        window.__promesaStreamAR = null;
+
+        // Vincula el stream de cámara al visor base y a cualquier <video> de MindAR
+        window.vincularStreamAVideos = function (stream) {
+            if (!stream) return;
+            window.__streamCamaraAR = stream;
+
+            const btnPermiso = document.getElementById("btnPermisoCamara");
+            if (btnPermiso) btnPermiso.style.display = "none";
+
+            const videos = document.querySelectorAll("video");
+            videos.forEach((vid) => {
+                vid.setAttribute("playsinline", "");
+                vid.setAttribute("webkit-playsinline", "");
+                vid.setAttribute("muted", "");
+                vid.muted = true;
+                if (vid.srcObject !== stream) {
+                    vid.srcObject = stream;
+                }
+                const playProm = vid.play();
+                if (playProm && typeof playProm.catch === "function") {
+                    playProm.catch(() => {});
+                }
+            });
+        };
+
+        // Interceptor getUserMedia con triple contingencia
+        if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+            const getUserMediaNativo = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+
+            window.solicitarStreamCamaraSeguro = async function () {
+                if (window.__streamCamaraAR && window.__streamCamaraAR.active) {
+                    const tracks = window.__streamCamaraAR.getVideoTracks();
+                    if (tracks.length > 0 && tracks[0].readyState === "live") {
+                        window.vincularStreamAVideos(window.__streamCamaraAR);
+                        return window.__streamCamaraAR;
+                    }
+                }
+
+                if (window.__promesaStreamAR) {
+                    return window.__promesaStreamAR;
+                }
+
+                window.__promesaStreamAR = (async () => {
+                    const intentos = [
+                        {
+                            audio: false,
+                            video: {
+                                facingMode: { ideal: window.modoCamaraActual || "environment" },
+                                width: { ideal: window.ficha.camara.width || 1280 },
+                                height: { ideal: window.ficha.camara.height || 720 }
+                            }
+                        },
+                        {
+                            audio: false,
+                            video: { facingMode: "environment" }
+                        },
+                        {
+                            audio: false,
+                            video: true
+                        }
+                    ];
+
+                    let ultimoError = null;
+                    for (let i = 0; i < intentos.length; i++) {
+                        try {
+                            const stream = await getUserMediaNativo(intentos[i]);
+                            window.vincularStreamAVideos(stream);
+                            window.__promesaStreamAR = null;
+                            return stream;
+                        } catch (err) {
+                            ultimoError = err;
+                        }
+                    }
+
+                    window.__promesaStreamAR = null;
+                    const btnPermiso = document.getElementById("btnPermisoCamara");
+                    if (btnPermiso) btnPermiso.style.display = "inline-flex";
+                    throw ultimoError || new Error("No se pudo iniciar la cámara");
+                })();
+
+                return window.__promesaStreamAR;
+            };
+
+            navigator.mediaDevices.getUserMedia = function (constraints) {
+                if (constraints && constraints.video) {
+                    return window.solicitarStreamCamaraSeguro(constraints);
+                }
+                return getUserMediaNativo(constraints);
+            };
+        }
+    </script>
+
+    <!-- ===================================================== -->
+    <!-- 2. LIBRERÍAS WEBAR (A-FRAME + MINDAR + MESHOPT)       -->
+    <!-- ===================================================== -->
+    <script src="https://aframe.io/releases/1.4.2/aframe.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/mind-ar@1.2.5/dist/mindar-image-aframe.prod.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/meshoptimizer@0.20.0/meshopt_decoder.js"></script>
+
+    <!-- ===================================================== -->
+    <!-- 3. ESTILOS UI/UX — FUTURISMO MINIMALISTA TRANSLÚCIDO  -->
+    <!-- ===================================================== -->
+    <style>
+        :root {
+            --glass-surface: rgba(8, 12, 22, 0.34);
+            --glass-surface-strong: rgba(10, 14, 26, 0.84);
+            --glass-border: rgba(255, 255, 255, 0.14);
+            --glass-border-bright: rgba(255, 255, 255, 0.28);
+            --accent-cyan: #00f3ff;
+            --accent-magenta: #ff2a75;
+            --accent-mint: #00f5a0;
+            --text-primary: rgba(246, 250, 255, 0.94);
+            --text-secondary: rgba(244, 248, 255, 0.68);
+        }
+
+        * {
+            box-sizing: border-box;
+            -webkit-tap-highlight-color: transparent;
+            user-select: none;
+        }
+
+        html {
+            margin: 0;
+            padding: 0;
+            width: 100%;
+            height: 100%;
+            overflow: hidden;
+            background-color: #05070d;
+        }
+
+        body {
+            margin: 0;
+            padding: 0;
+            width: 100%;
+            height: 100%;
+            overflow: hidden;
+            font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            background: transparent !important;
+            color: var(--text-primary);
+            touch-action: none;
+        }
+
+        #videoCamaraBase,
+        body > video {
+            position: fixed !important;
+            top: 50% !important;
+            left: 50% !important;
+            min-width: 100vw !important;
+            min-height: 100vh !important;
+            width: 100vw !important;
+            height: 100vh !important;
+            transform: translate(-50%, -50%) !important;
+            object-fit: cover !important;
+            z-index: -1 !important;
+            display: block !important;
+            visibility: visible !important;
+            opacity: 1 !important;
+            pointer-events: none !important;
+        }
+
+        a-scene#escenaAR {
+            position: fixed !important;
+            inset: 0 !important;
+            width: 100vw !important;
+            height: 100vh !important;
+            z-index: 2 !important;
+            background: transparent !important;
+        }
+
+        a-scene#escenaAR canvas.a-canvas {
+            width: 100vw !important;
+            height: 100vh !important;
+            background: transparent !important;
+        }
+
+        .spatial-vignette {
+            position: fixed;
+            inset: 0;
+            pointer-events: none;
+            z-index: 110;
+            background: radial-gradient(circle at center, transparent 78%, rgba(4, 6, 14, 0.34) 100%);
+        }
+
+        /* ===================================================== */
+        /* BARRA SUPERIOR: SOLO ESTADO AR E INSTAGRAM            */
+        /* ===================================================== */
+        .top-bar {
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100%;
+            z-index: 300;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            padding: 14px 16px;
+            padding-top: max(14px, env(safe-area-inset-top));
+            pointer-events: none;
+            gap: 10px;
+        }
+
+        .status-pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 9px;
+            background: var(--glass-surface);
+            border: 1px solid var(--glass-border);
+            padding: 8px 15px;
+            border-radius: 999px;
+            backdrop-filter: blur(18px) saturate(150%);
+            -webkit-backdrop-filter: blur(18px) saturate(150%);
+            box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.1);
+            transition: border-color 0.35s ease, background 0.35s ease;
+        }
+
+        .status-dot {
+            width: 7px;
+            height: 7px;
+            border-radius: 50%;
+            background: var(--accent-cyan);
+            box-shadow: 0 0 10px var(--accent-cyan);
+            transition: background-color 0.3s ease, box-shadow 0.3s ease;
+        }
+
+        .status-pill.activo {
+            border-color: rgba(0, 245, 160, 0.42);
+        }
+        .status-pill.activo .status-dot {
+            background: var(--accent-mint);
+            box-shadow: 0 0 12px var(--accent-mint);
+        }
+
+        .status-pill.retencion {
+            border-color: rgba(255, 42, 117, 0.45);
+        }
+        .status-pill.retencion .status-dot {
+            background: var(--accent-magenta);
+            box-shadow: 0 0 12px var(--accent-magenta);
+        }
+
+        #estadoCarga {
+            font-size: 11.5px;
+            font-weight: 500;
+            letter-spacing: 0.35px;
+            color: var(--text-primary);
+            white-space: nowrap;
+        }
+
+        .btn-ig-top {
+            pointer-events: auto;
+            height: 36px;
+            padding: 0 14px;
+            border-radius: 999px;
+            background: var(--glass-surface);
+            color: var(--text-primary);
+            border: 1px solid var(--glass-border);
+            backdrop-filter: blur(18px) saturate(150%);
+            -webkit-backdrop-filter: blur(18px) saturate(150%);
+            box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.1);
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            gap: 7px;
+            text-decoration: none;
+            font-size: 11.5px;
+            font-weight: 500;
+            letter-spacing: 0.2px;
+            cursor: pointer;
+            transition: transform 0.2s cubic-bezier(0.2, 0.8, 0.2, 1), border-color 0.25s ease, background 0.25s ease;
+        }
+        .btn-ig-top:hover {
+            border-color: rgba(0, 243, 255, 0.38);
+            background: rgba(14, 22, 38, 0.48);
+        }
+        .btn-ig-top:active {
+            transform: scale(0.93);
+        }
+
+        .btn-ig-top svg {
+            width: 14px;
+            height: 14px;
+            stroke: var(--accent-magenta);
+            filter: drop-shadow(0 0 5px rgba(255, 42, 117, 0.4));
+            flex-shrink: 0;
+        }
+
+        #btnPermisoCamara {
+            position: fixed;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            z-index: 350;
+            display: none;
+            align-items: center;
+            gap: 10px;
+            padding: 14px 24px;
+            border-radius: 999px;
+            background: rgba(10, 16, 30, 0.78);
+            backdrop-filter: blur(16px);
+            -webkit-backdrop-filter: blur(16px);
+            color: var(--accent-cyan);
+            border: 1px solid rgba(0, 243, 255, 0.5);
+            box-shadow: 0 0 28px rgba(0, 243, 255, 0.25);
+            font-size: 13px;
+            font-weight: 600;
+            letter-spacing: 0.4px;
+            cursor: pointer;
+        }
+
+        /* ===================================================== */
+        /* RETÍCULA DE ESCANEO MINIMALISTA                       */
+        /* ===================================================== */
+        #ui-escaneo {
+            position: fixed;
+            inset: 0;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            z-index: 150;
+            pointer-events: none;
+            transition: opacity 0.35s ease;
+        }
+
+        .marco-escaner {
+            width: 60vw;
+            max-width: 230px;
+            height: 60vw;
+            max-height: 230px;
+            border-radius: 50%;
+            position: relative;
+            border: 1px solid rgba(0, 243, 255, 0.32);
+            background: radial-gradient(circle, rgba(0, 243, 255, 0.03) 0%, transparent 70%);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            transition: transform 0.35s ease, border-color 0.3s ease;
+        }
+
+        .marco-escaner::before {
+            content: "";
+            position: absolute;
+            inset: -8px;
+            border-radius: 50%;
+            border: 1px dashed rgba(255, 255, 255, 0.16);
+            animation: giroOrbita 20s linear infinite;
+        }
+
+        .marco-escaner.detectado {
+            border-color: rgba(0, 245, 160, 0.8);
+            transform: scale(1.06);
+        }
+
+        .linea-escaner {
+            width: 70%;
+            height: 1.5px;
+            border-radius: 999px;
+            background: linear-gradient(90deg, transparent, var(--accent-cyan), var(--accent-magenta), transparent);
+            box-shadow: 0 0 10px var(--accent-cyan);
+            animation: pulsoOrganico 2.4s infinite ease-in-out;
+            transition: opacity 0.25s ease;
+        }
+        .marco-escaner.detectado .linea-escaner {
+            opacity: 0;
+            animation-play-state: paused;
+        }
+
+        @keyframes pulsoOrganico {
+            0%, 100% { transform: translateY(-56px) scaleX(0.7); opacity: 0.2; }
+            50% { transform: translateY(56px) scaleX(0.95); opacity: 0.85; }
+        }
+        @keyframes giroOrbita {
+            from { transform: rotate(0deg); }
+            to { transform: rotate(360deg); }
+        }
+
+        /* ===================================================== */
+        /* PÍLDORA FLOTANTE DE EXPLORACIÓN 360°                  */
+        /* ===================================================== */
+        #hintExploracion {
+            position: fixed;
+            bottom: max(112px, calc(98px + env(safe-area-inset-bottom)));
+            left: 50%;
+            transform: translateX(-50%) translateY(8px);
+            z-index: 260;
+            pointer-events: none;
+            background: var(--glass-surface);
+            border: 1px solid var(--glass-border);
+            padding: 6px 15px;
+            border-radius: 999px;
+            backdrop-filter: blur(16px);
+            -webkit-backdrop-filter: blur(16px);
+            font-size: 11px;
+            font-weight: 400;
+            letter-spacing: 0.3px;
+            color: var(--text-secondary);
+            white-space: nowrap;
+            opacity: 0;
+            transition: opacity 0.4s ease, transform 0.4s ease;
+        }
+        #hintExploracion.visible {
+            opacity: 1;
+            transform: translateX(-50%) translateY(0);
+        }
+
+        /* ===================================================== */
+        /* DOCK DE CAPTURA FUTURISTA SEMITRANSPARENTE (ABSTRACT) */
+        /* ===================================================== */
+        .contenedor-controles {
+            position: fixed;
+            bottom: 24px;
+            bottom: max(24px, env(safe-area-inset-bottom));
+            left: 50%;
+            transform: translateX(-50%);
+            z-index: 280;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            gap: 10px;
+        }
+
+        #badgeTiempo {
+            display: none;
+            align-items: center;
+            gap: 8px;
+            background: rgba(14, 10, 20, 0.52);
+            backdrop-filter: blur(16px);
+            -webkit-backdrop-filter: blur(16px);
+            color: var(--text-primary);
+            border: 1px solid rgba(255, 42, 117, 0.42);
+            font-size: 11.5px;
+            font-weight: 500;
+            letter-spacing: 1.2px;
+            padding: 5px 14px;
+            border-radius: 999px;
+        }
+        #badgeTiempo.activo {
+            display: flex;
+        }
+
+        .punto-parpadeo {
+            width: 6px;
+            height: 6px;
+            border-radius: 50%;
+            background: var(--accent-magenta);
+            box-shadow: 0 0 8px var(--accent-magenta);
+            animation: parpadeo 1s infinite;
+        }
+        @keyframes parpadeo {
+            0%, 100% { opacity: 1; }
+            50% { opacity: 0.2; }
+        }
+
+        .dock-captura {
+            display: flex;
+            align-items: center;
+            gap: 22px;
+            background: rgba(8, 12, 22, 0.28);
+            border: 1px solid rgba(255, 255, 255, 0.13);
+            padding: 9px 22px;
+            border-radius: 999px;
+            backdrop-filter: blur(22px) saturate(160%);
+            -webkit-backdrop-filter: blur(22px) saturate(160%);
+            box-shadow: 0 14px 36px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+        }
+
+        .dock-divider {
+            width: 1px;
+            height: 24px;
+            background: linear-gradient(180deg, transparent, rgba(255, 255, 255, 0.18), transparent);
+        }
+
+        .btn-abstract {
+            position: relative;
+            width: 52px;
+            height: 52px;
+            border-radius: 50%;
+            padding: 0;
+            cursor: pointer;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            touch-action: manipulation;
+            backdrop-filter: blur(12px);
+            -webkit-backdrop-filter: blur(12px);
+            transition: transform 0.22s cubic-bezier(0.2, 0.8, 0.2, 1), border-color 0.25s ease, background 0.25s ease, box-shadow 0.25s ease;
+        }
+        .btn-abstract:active {
+            transform: scale(0.88);
+        }
+
+        /* Botón Abstracto de Fotografía: Cristal Cian Translúcido + Retícula Geométrica */
+        #btnFoto {
+            background: rgba(255, 255, 255, 0.05);
+            border: 1px solid rgba(0, 243, 255, 0.38);
+            color: rgba(244, 248, 255, 0.92);
+            box-shadow: 0 0 20px rgba(0, 243, 255, 0.1), inset 0 0 12px rgba(0, 243, 255, 0.06);
+        }
+        #btnFoto:hover {
+            background: rgba(0, 243, 255, 0.1);
+            border-color: rgba(0, 243, 255, 0.68);
+            box-shadow: 0 0 24px rgba(0, 243, 255, 0.22), inset 0 0 14px rgba(0, 243, 255, 0.12);
+        }
+        #btnFoto svg {
+            width: 26px;
+            height: 26px;
+            overflow: visible;
+            filter: drop-shadow(0 0 6px rgba(0, 243, 255, 0.35));
+            transition: transform 0.3s ease;
+        }
+        #btnFoto:active svg {
+            transform: rotate(45deg) scale(0.92);
+        }
+
+        /* Botón Abstracto de Video: Cristal Magenta Translúcido + Pulso Orbital */
+        #btnVideo {
+            background: rgba(255, 42, 117, 0.06);
+            border: 1px solid rgba(255, 42, 117, 0.38);
+            color: rgba(244, 248, 255, 0.92);
+            box-shadow: 0 0 20px rgba(255, 42, 117, 0.1), inset 0 0 12px rgba(255, 42, 117, 0.06);
+        }
+        #btnVideo:hover {
+            background: rgba(255, 42, 117, 0.12);
+            border-color: rgba(255, 42, 117, 0.68);
+            box-shadow: 0 0 24px rgba(255, 42, 117, 0.22), inset 0 0 14px rgba(255, 42, 117, 0.12);
+        }
+        #btnVideo svg {
+            width: 26px;
+            height: 26px;
+            overflow: visible;
+            filter: drop-shadow(0 0 6px rgba(255, 42, 117, 0.4));
+        }
+
+        #btnVideo .nucleo-orbital {
+            fill: rgba(255, 42, 117, 0.85);
+            transition: all 0.28s cubic-bezier(0.4, 0, 0.2, 1);
+            transform-origin: center;
+        }
+        #btnVideo .stop-glyph {
+            opacity: 0;
+            transform: scale(0.4);
+            transform-origin: center;
+            fill: var(--accent-cyan);
+            transition: all 0.28s cubic-bezier(0.4, 0, 0.2, 1);
+        }
+        #btnVideo .anillo-pulso {
+            transform-origin: center;
+            transition: stroke 0.3s ease;
+        }
+
+        /* Estado Grabando */
+        #btnVideo.grabando {
+            background: rgba(0, 243, 255, 0.09);
+            border-color: rgba(0, 243, 255, 0.72);
+            box-shadow: 0 0 26px rgba(0, 243, 255, 0.28), inset 0 0 14px rgba(0, 243, 255, 0.14);
+        }
+        #btnVideo.grabando svg {
+            filter: drop-shadow(0 0 8px rgba(0, 243, 255, 0.5));
+        }
+        #btnVideo.grabando .anillo-pulso {
+            stroke: var(--accent-cyan);
+            animation: giroOrbita 6s linear infinite;
+        }
+        #btnVideo.grabando .nucleo-orbital {
+            opacity: 0;
+            transform: scale(0.2);
+        }
+        #btnVideo.grabando .stop-glyph {
+            opacity: 1;
+            transform: scale(1);
+        }
+
+        #flashPantalla {
+            position: fixed;
+            inset: 0;
+            background: #ffffff;
+            opacity: 0;
+            pointer-events: none;
+            z-index: 500;
+            transition: opacity 0.2s ease;
+        }
+
+        /* ===================================================== */
+        /* MODAL DE VISTA PREVIA MULTIMEDIA                      */
+        /* ===================================================== */
+        #modalPreview {
+            position: fixed;
+            inset: 0;
+            background: rgba(4, 7, 15, 0.82);
+            backdrop-filter: blur(18px);
+            -webkit-backdrop-filter: blur(18px);
+            z-index: 600;
+            display: none;
+            flex-direction: column;
+            justify-content: center;
+            align-items: center;
+            padding: 18px;
+        }
+        #modalPreview.activo {
+            display: flex;
+        }
+
+        .tarjeta-preview {
+            background: var(--glass-surface-strong);
+            border: 1px solid var(--glass-border);
+            border-radius: 24px;
+            padding: 18px;
+            width: 100%;
+            max-width: 380px;
+            color: var(--text-primary);
+            box-shadow: 0 22px 50px rgba(0, 0, 0, 0.65);
+            text-align: center;
+        }
+
+        .cabecera-preview {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 12px;
+            font-size: 13px;
+            font-weight: 500;
+            letter-spacing: 0.3px;
+        }
+
+        #pesoArchivo {
+            background: rgba(0, 243, 255, 0.1);
+            color: var(--accent-cyan);
+            border: 1px solid rgba(0, 243, 255, 0.25);
+            padding: 4px 10px;
+            border-radius: 999px;
+            font-weight: 500;
+            font-size: 11px;
+        }
+
+        .contenedor-media {
+            width: 100%;
+            max-height: 55vh;
+            border-radius: 16px;
+            overflow: hidden;
+            background: #000000;
+            margin-bottom: 14px;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+        }
+        .contenedor-media img, .contenedor-media video {
+            max-width: 100%;
+            max-height: 55vh;
+            object-fit: contain;
+            display: block;
+        }
+
+        .acciones-preview {
+            display: flex;
+            gap: 8px;
+        }
+        .btn-modal {
+            flex: 1;
+            padding: 12px 10px;
+            border: 1px solid var(--glass-border);
+            border-radius: 14px;
+            font-size: 12.5px;
+            font-weight: 500;
+            letter-spacing: 0.3px;
+            cursor: pointer;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 6px;
+            touch-action: manipulation;
+        }
+        #btnCerrarPreview {
+            background: rgba(255, 255, 255, 0.08);
+            color: #ffffff;
+            flex: 0.5;
+        }
+        #btnCompartir {
+            display: none;
+            background: rgba(0, 245, 160, 0.18);
+            border-color: rgba(0, 245, 160, 0.45);
+            color: var(--accent-mint);
+        }
+        #btnDescargar {
+            background: rgba(0, 243, 255, 0.16);
+            border-color: rgba(0, 243, 255, 0.45);
+            color: var(--accent-cyan);
+        }
+    </style>
+
+    <!-- ===================================================== -->
+    <!-- 4. MOTOR AR: TAMAÑO FIJO 3X + GIRO TÁCTIL + SIN ZOOM  -->
+    <!-- ===================================================== -->
+    <script>
+        async function obtenerUrlConCache(url) {
+            if (!('caches' in window)) return url;
+            try {
+                const cache = await caches.open('torimask-ar-cache-v5');
+                let response = await cache.match(url);
+                if (!response) {
+                    response = await fetch(url, { cache: 'force-cache' });
+                    if (response && response.ok) {
+                        cache.put(url, response.clone());
+                    } else {
+                        return url;
+                    }
+                }
+                const blob = await response.blob();
+                return URL.createObjectURL(blob);
+            } catch (e) {
+                return url;
+            }
+        }
+
+        function calcularResolucionCaptura(vw, vh, modo) {
+            const minSide = Math.min(vw, vh);
+            const escalaBase = (modo === 'video' ? 1080 : 1440) / minSide;
+            const capLong = modo === 'video' ? 2560 : 3840;
+
+            let outW = Math.round((vw * escalaBase) / 2) * 2;
+            let outH = Math.round((vh * escalaBase) / 2) * 2;
+
+            if (Math.max(outW, outH) > capLong) {
+                const s = capLong / Math.max(outW, outH);
+                outW = Math.round((outW * s) / 2) * 2;
+                outH = Math.round((outH * s) / 2) * 2;
+            }
+            return { w: Math.max(2, outW), h: Math.max(2, outH) };
+        }
+
+        window.capturadorAR = {
+            solicitarFoto: false,
+            grabandoVideo: false,
+            canvasCompuesto: null,
+            ctxCompuesto: null
+        };
+
+        // ============================================================
+        // COMPOSITOR MULTIMEDIA (CAPTURA DE CÁMARA + MODELO 3D)
+        // ============================================================
+        AFRAME.registerComponent('compositor-ar', {
+            init: function () {
+                const canvas = document.createElement('canvas');
+                canvas.width = 720;
+                canvas.height = 960;
+                window.capturadorAR.canvasCompuesto = canvas;
+                window.capturadorAR.ctxCompuesto = canvas.getContext('2d', { alpha: false });
+
+                this._lastDrawTime = 0;
+                this._rects = null;
+
+                window.addEventListener('resize', () => { this._rects = null; }, { passive: true });
+                window.addEventListener('orientationchange', () => { this._rects = null; }, { passive: true });
+            },
+
+            invalidarRects: function () { this._rects = null; },
+
+            _obtenerVideoActivo: function () {
+                const videos = document.querySelectorAll('video');
+                for (let i = 0; i < videos.length; i++) {
+                    if (videos[i].readyState >= 2 && videos[i].videoWidth > 0) {
+                        return videos[i];
+                    }
+                }
+                return document.getElementById('videoCamaraBase') || videos[0] || null;
+            },
+
+            _getRects: function () {
+                const video = this._obtenerVideoActivo();
+                const glCanvas = this.el.canvas;
+                if (!glCanvas) return null;
+
+                const vw = window.innerWidth || 720;
+                const vh = window.innerHeight || 960;
+
+                const vRect = (video && video.readyState >= 2)
+                    ? video.getBoundingClientRect()
+                    : { left: 0, top: 0, width: vw, height: vh };
+
+                const cRect = glCanvas.getBoundingClientRect();
+
+                return { video, glCanvas, vRect, cRect, vw, vh };
+            },
+
+            tock: function (time) {
+                if (!window.capturadorAR.solicitarFoto && !window.capturadorAR.grabandoVideo) return;
+
+                if (window.capturadorAR.grabandoVideo) {
+                    if (time - this._lastDrawTime < 32) return;
+                    this._lastDrawTime = time;
+                }
+
+                this.dibujarFrame();
+            },
+
+            dibujarFrame: function () {
+                const compCanvas = window.capturadorAR.canvasCompuesto;
+                const ctx = window.capturadorAR.ctxCompuesto;
+                if (!compCanvas || !ctx) return;
+
+                const r = this._getRects();
+                if (!r || !r.glCanvas) return;
+
+                const { video, glCanvas, vRect, cRect, vw, vh } = r;
+
+                if (!window.capturadorAR.grabandoVideo && window.capturadorAR.solicitarFoto) {
+                    const target = calcularResolucionCaptura(vw, vh, 'foto');
+                    if (compCanvas.width !== target.w || compCanvas.height !== target.h) {
+                        compCanvas.width = target.w;
+                        compCanvas.height = target.h;
+                    }
+                }
+
+                const W = compCanvas.width;
+                const H = compCanvas.height;
+
+                ctx.fillStyle = '#05070d';
+                ctx.fillRect(0, 0, W, H);
+
+                if (video && video.readyState >= 2) {
+                    ctx.drawImage(
+                        video,
+                        (vRect.left / vw) * W,
+                        (vRect.top / vh) * H,
+                        (vRect.width / vw) * W,
+                        (vRect.height / vh) * H
+                    );
+                }
+
+                ctx.drawImage(
+                    glCanvas,
+                    (cRect.left / vw) * W,
+                    (cRect.top / vh) * H,
+                    (cRect.width / vw) * W,
+                    (cRect.height / vh) * H
+                );
+
+                if (window.capturadorAR.solicitarFoto) {
+                    window.capturadorAR.solicitarFoto = false;
+                    compCanvas.toBlob((blob) => {
+                        if (blob && window.mostrarVistaPreviaArchivo) {
+                            window.mostrarVistaPreviaArchivo(blob, 'foto');
+                        }
+                    }, 'image/jpeg', window.ficha.calidadFotoJPEG || 0.92);
+                }
+            }
+        });
+
+        // ============================================================
+        // COMPONENTE PRINCIPAL: TAMAÑO FIJO 3X + GIRO CON LOS DEDOS
+        // ============================================================
+        AFRAME.registerComponent('modelo-cyberpunk-ar', {
+            init: function () {
+                const THREE = AFRAME.THREE;
+                this.mixer = null;
+                this.actions = [];
+                this.giroRespaldo = false;
+                this.contenedor = null;
+                this.grupoExploracion = new THREE.Group();
+                this.anilloEscaner = null;
+                this.materialesAnimables = [];
+
+                this.estado = 'OCULTO';
+                this.progresoMat = 0;
+                this.rastreandoEnVivo = false;
+                this.tiempoPerdidaInicio = 0;
+                this.poseInicializada = false;
+                this.relojPulso = 0;
+                this.smoothDelta = 1 / 60;
+
+                // Variables únicamente para rotación táctil 360° (sin zoom)
+                this.rotUsuarioY = 0;
+                this.rotUsuarioX = 0;
+                this.targetRotUsuarioY = 0;
+                this.targetRotUsuarioX = 0;
+                this.anguloGiroLento = 0;
+
+                this.radioModeloLocal = 2.75;
+                this.minYLocal = -2.75;
+                this.maxYLocal = 2.75;
+
+                this._tPos = new THREE.Vector3();
+                this._tQuat = new THREE.Quaternion();
+                this._tScale = new THREE.Vector3();
+
+                const el = this.el;
+                const anclaEstable = document.getElementById('anclaEstableAR');
+                const targetEl = document.getElementById('objetivoAR');
+                const estadoUI = document.getElementById('estadoCarga');
+                const statusPill = document.getElementById('statusPill');
+
+                this.anclaObj = anclaEstable.object3D;
+                this.targetObj = targetEl.object3D;
+                this.anclaObj.visible = false;
+
+                const configurarRenderer = () => {
+                    if (el.sceneEl && el.sceneEl.renderer) {
+                        el.sceneEl.renderer.localClippingEnabled = false;
+                        el.sceneEl.renderer.shadowMap.enabled = false;
+                    }
+                };
+                if (el.sceneEl.hasLoaded) configurarRenderer();
+                else el.sceneEl.addEventListener('loaded', configurarRenderer);
+
+                // Anillo de materialización holográfica
+                const crearAnilloEscaner = (radio) => {
+                    const group = new THREE.Group();
+
+                    const geoRing = new THREE.RingGeometry(radio * 0.82, radio * 0.98, 40);
+                    geoRing.rotateX(-Math.PI / 2);
+                    const matRing = new THREE.MeshBasicMaterial({
+                        color: 0x00f3ff,
+                        side: THREE.DoubleSide,
+                        transparent: true,
+                        opacity: 0.85,
+                        blending: THREE.AdditiveBlending,
+                        depthWrite: false,
+                        depthTest: false
+                    });
+
+                    const geoGlow = new THREE.RingGeometry(radio * 0.45, radio * 0.82, 40);
+                    geoGlow.rotateX(-Math.PI / 2);
+                    const matGlow = new THREE.MeshBasicMaterial({
+                        color: 0xff2a75,
+                        side: THREE.DoubleSide,
+                        transparent: true,
+                        opacity: 0.28,
+                        blending: THREE.AdditiveBlending,
+                        depthWrite: false,
+                        depthTest: false
+                    });
+
+                    group.add(new THREE.Mesh(geoRing, matRing));
+                    group.add(new THREE.Mesh(geoGlow, matGlow));
+                    group.renderOrder = 10;
+                    group.visible = false;
+                    return group;
+                };
+
+                const esMallaTribal = (node, mat, totalMallas) => {
+                    const etiqueta = ((node.name || "") + " " + (node.parent?.name || "") + " " + (mat.name || "")).toLowerCase();
+                    if (/tribal|sigil|symbol|curve|logo|tatu|demon|inner|vector|path/i.test(etiqueta)) {
+                        return true;
+                    }
+                    if (/sphere|esfera|mask|mascara|face|cara|head|glass|orb/i.test(etiqueta)) {
+                        return false;
+                    }
+                    if (!mat.map && mat.color) {
+                        const luma = 0.299 * mat.color.r + 0.587 * mat.color.g + 0.114 * mat.color.b;
+                        if (luma < 0.22 && totalMallas > 1) return true;
+                    }
+                    return false;
+                };
+
+                // Modelo 3D de respaldo en caso de error de red con el GLB
+                const construirModeloRespaldoProcedural = () => {
+                    const root = new THREE.Group();
+
+                    const matTribal = new THREE.MeshStandardMaterial({
+                        name: "tribal_metallic_black",
+                        color: window.ficha.tribalColorHex ?? 0x101216,
+                        metalness: window.ficha.tribalMetalness ?? 0.85,
+                        roughness: window.ficha.tribalRoughness ?? 0.22,
+                        side: THREE.DoubleSide,
+                        depthWrite: true
+                    });
+                    matTribal.userData.origEmissive = matTribal.emissive.clone();
+                    matTribal.userData.origEmissiveIntensity = 1.0;
+                    this.materialesAnimables.push(matTribal);
+
+                    const grupoTribal = new THREE.Group();
+                    const geoCuerno = new THREE.TorusGeometry(0.42, 0.055, 16, 48, Math.PI * 1.15);
+                    const cuernoIzq = new THREE.Mesh(geoCuerno, matTribal);
+                    cuernoIzq.position.set(-0.22, 0.18, 0);
+                    cuernoIzq.rotation.set(0.15, 0.2, 0.85);
+                    cuernoIzq.renderOrder = 1;
+
+                    const cuernoDer = new THREE.Mesh(geoCuerno, matTribal);
+                    cuernoDer.position.set(0.22, 0.18, 0);
+                    cuernoDer.rotation.set(0.15, -0.2, 2.29);
+                    cuernoDer.renderOrder = 1;
+
+                    const geoNudo = new THREE.TorusKnotGeometry(0.28, 0.042, 80, 16, 2, 3);
+                    const nudoCentral = new THREE.Mesh(geoNudo, matTribal);
+                    nudoCentral.scale.set(1.0, 1.35, 0.55);
+                    nudoCentral.renderOrder = 1;
+
+                    grupoTribal.add(cuernoIzq, cuernoDer, nudoCentral);
+                    root.add(grupoTribal);
+
+                    const matMascara = new THREE.MeshStandardMaterial({
+                        name: "torimask_crimson",
+                        color: 0xc81e32,
+                        metalness: 0.35,
+                        roughness: 0.32,
+                        side: THREE.DoubleSide,
+                        depthWrite: true
+                    });
+                    matMascara.userData.origEmissive = matMascara.emissive.clone();
+                    matMascara.userData.origEmissiveIntensity = 1.0;
+                    this.materialesAnimables.push(matMascara);
+
+                    const geoAnilloMascara = new THREE.TorusGeometry(0.56, 0.025, 16, 64);
+                    const aro1 = new THREE.Mesh(geoAnilloMascara, matMascara);
+                    aro1.rotation.x = Math.PI / 3;
+                    aro1.renderOrder = 1;
+                    const aro2 = new THREE.Mesh(geoAnilloMascara, matMascara);
+                    aro2.rotation.y = Math.PI / 3;
+                    aro2.renderOrder = 1;
+                    root.add(aro1, aro2);
+
+                    const matEsfera = new THREE.MeshStandardMaterial({
+                        name: "outer_sphere_mask",
+                        color: 0xd8f4ff,
+                        metalness: 0.2,
+                        roughness: 0.12,
+                        transparent: true,
+                        opacity: 0.22,
+                        depthWrite: false,
+                        side: THREE.DoubleSide
+                    });
+                    matEsfera.userData.origEmissive = matEsfera.emissive.clone();
+                    matEsfera.userData.origEmissiveIntensity = 1.0;
+                    this.materialesAnimables.push(matEsfera);
+
+                    const geoEsfera = new THREE.SphereGeometry(0.68, 36, 36);
+                    const meshEsfera = new THREE.Mesh(geoEsfera, matEsfera);
+                    meshEsfera.renderOrder = 2;
+                    root.add(meshEsfera);
+
+                    const escalaObjetivo = window.ficha.escala || 5.55;
+                    root.scale.setScalar(escalaObjetivo * 0.65);
+
+                    this.radioModeloLocal = escalaObjetivo * 0.52;
+                    this.minYLocal = -this.radioModeloLocal;
+                    this.maxYLocal = this.radioModeloLocal;
+
+                    this.anilloEscaner = crearAnilloEscaner(this.radioModeloLocal);
+                    el.object3D.add(this.anilloEscaner);
+
+                    this.grupoExploracion.add(root);
+                    el.setObject3D('mesh', this.grupoExploracion);
+                    this.contenedor = root;
+                    this.giroRespaldo = true;
+
+                    if (estadoUI) estadoUI.textContent = "Listo para escanear";
+                };
+
+                const cargarGLB = async () => {
+                    const loader = new THREE.GLTFLoader();
+
+                    const meshopt = (typeof MeshoptDecoder !== 'undefined') ? MeshoptDecoder : window.MeshoptDecoder;
+                    if (meshopt) loader.setMeshoptDecoder(meshopt);
+
+                    if (THREE.DRACOLoader) {
+                        const dracoLoader = new THREE.DRACOLoader();
+                        dracoLoader.setDecoderPath('https://www.gstatic.com/draco/versioned/decoders/1.5.6/');
+                        loader.setDRACOLoader(dracoLoader);
+                    }
+
+                    const modelUrl = await obtenerUrlConCache(window.ficha.modelo);
+
+                    loader.load(
+                        modelUrl,
+                        (gltf) => {
+                            const model = gltf.scene;
+                            const listaNodos = [];
+
+                            model.traverse((node) => {
+                                if (node.isMesh) {
+                                    node.frustumCulled = false;
+                                    listaNodos.push(node);
+                                }
+                            });
+
+                            model.updateMatrixWorld(true);
+                            const boxGlobal = new THREE.Box3();
+                            listaNodos.forEach((n) => boxGlobal.expandByObject(n));
+
+                            if (gltf.animations && gltf.animations.length > 0) {
+                                this.mixer = new THREE.AnimationMixer(model);
+                                this.mixer.timeScale = window.ficha.velocidadAnimacion ?? 1.0;
+
+                                let maxDur = 0;
+                                gltf.animations.forEach((clip) => {
+                                    if (clip.duration > maxDur) maxDur = clip.duration;
+                                    const action = this.mixer.clipAction(clip);
+                                    action.setLoop(THREE.LoopRepeat, Infinity);
+                                    action.play();
+                                    this.actions.push(action);
+                                });
+
+                                if (maxDur > 0) {
+                                    const muestras = [0, maxDur * 0.25, maxDur * 0.5, maxDur * 0.75];
+                                    for (let i = 0; i < muestras.length; i++) {
+                                        this.mixer.setTime(muestras[i]);
+                                        model.updateMatrixWorld(true);
+                                        listaNodos.forEach((n) => boxGlobal.expandByObject(n));
+                                    }
+                                }
+                                this.mixer.setTime(0);
+                                model.updateMatrixWorld(true);
+                            } else {
+                                this.giroRespaldo = true;
+                            }
+
+                            if (boxGlobal.isEmpty()) boxGlobal.setFromObject(model);
+
+                            const materialesVistos = new Set();
+
+                            listaNodos.forEach((node) => {
+                                const origMats = Array.isArray(node.material) ? node.material : [node.material];
+                                let nodoEsTransparente = false;
+
+                                origMats.forEach((mat) => {
+                                    if (!mat) return;
+                                    const esTribal = esMallaTribal(node, mat, listaNodos.length);
+                                    const etiqueta = ((node.name || "") + " " + (mat.name || "")).toLowerCase();
+                                    const esEsferaCristal = /sphere|esfera|glass|orb|outer/i.test(etiqueta);
+
+                                    if (!materialesVistos.has(mat)) {
+                                        materialesVistos.add(mat);
+                                        mat.clippingPlanes = null;
+                                        mat.side = THREE.DoubleSide;
+
+                                        if (esTribal) {
+                                            if (mat.color) mat.color.setHex(window.ficha.tribalColorHex ?? 0x101216);
+                                            if ('metalness' in mat) mat.metalness = window.ficha.tribalMetalness ?? 0.85;
+                                            if ('roughness' in mat) mat.roughness = window.ficha.tribalRoughness ?? 0.22;
+                                            mat.transparent = false;
+                                            mat.opacity = 1.0;
+                                            mat.depthWrite = true;
+                                        } else if (mat.transparent || (mat.opacity !== undefined && mat.opacity < 0.98) || esEsferaCristal) {
+                                            mat.depthWrite = false;
+                                            nodoEsTransparente = true;
+                                        } else {
+                                            mat.depthWrite = true;
+                                        }
+
+                                        if (mat.emissive) {
+                                            mat.userData.origEmissive = mat.emissive.clone();
+                                            mat.userData.origEmissiveIntensity = mat.emissiveIntensity ?? 1.0;
+                                        }
+                                        mat.needsUpdate = true;
+                                        this.materialesAnimables.push(mat);
+                                    } else if (mat.transparent || !mat.depthWrite) {
+                                        nodoEsTransparente = true;
+                                    }
+                                });
+
+                                node.renderOrder = nodoEsTransparente ? 2 : 1;
+                            });
+
+                            // Centrar y fijar un único tamaño al triple (5.55)
+                            const size = boxGlobal.getSize(new THREE.Vector3());
+                            const center = boxGlobal.getCenter(new THREE.Vector3());
+                            const maxDim = Math.max(size.x, size.y, size.z, size.length() * 0.72);
+
+                            const pivotGroup = new THREE.Group();
+                            const offsetGroup = new THREE.Group();
+
+                            offsetGroup.add(model);
+                            pivotGroup.add(offsetGroup);
+
+                            const escalaObjetivo = window.ficha.escala || 5.55;
+                            if (Number.isFinite(maxDim) && maxDim > 0.0001) {
+                                const factor = escalaObjetivo / maxDim;
+                                offsetGroup.position.set(-center.x, -center.y, -center.z);
+                                pivotGroup.scale.setScalar(factor);
+                            } else {
+                                pivotGroup.scale.setScalar(escalaObjetivo);
+                            }
+
+                            this.radioModeloLocal = escalaObjetivo * 0.55;
+                            this.minYLocal = -this.radioModeloLocal;
+                            this.maxYLocal = this.radioModeloLocal;
+
+                            this.anilloEscaner = crearAnilloEscaner(this.radioModeloLocal);
+                            el.object3D.add(this.anilloEscaner);
+
+                            this.grupoExploracion.add(pivotGroup);
+                            el.setObject3D('mesh', this.grupoExploracion);
+                            this.contenedor = pivotGroup;
+
+                            if (estadoUI && this.estado === 'OCULTO') {
+                                estadoUI.textContent = "Listo para escanear";
+                            }
+                        },
+                        undefined,
+                        () => {
+                            construirModeloRespaldoProcedural();
+                        }
+                    );
+                };
+
+                const meshoptGlobal = (typeof MeshoptDecoder !== 'undefined') ? MeshoptDecoder : window.MeshoptDecoder;
+                if (meshoptGlobal && meshoptGlobal.ready) {
+                    meshoptGlobal.ready.then(cargarGLB).catch(() => cargarGLB());
+                } else {
+                    cargarGLB();
+                }
+
+                // ============================================================
+                // GESTOS TÁCTILES: SOLO ROTACIÓN 360° CON DEDOS (SIN ZOOM)
+                // ============================================================
+                let arrastrando = false;
+                let prevX = 0, prevY = 0;
+                let ultimoTap = 0;
+
+                const esElementoUI = (target) => {
+                    return target && target.closest && target.closest('button, a, #modalPreview');
+                };
+
+                window.addEventListener('pointerdown', (e) => {
+                    if (this.estado === 'OCULTO' || esElementoUI(e.target)) return;
+                    const ahora = performance.now();
+                    if (ahora - ultimoTap < 280) {
+                        this.targetRotUsuarioY = 0;
+                        this.targetRotUsuarioX = 0;
+                    }
+                    ultimoTap = ahora;
+                    arrastrando = true;
+                    prevX = e.clientX;
+                    prevY = e.clientY;
+                }, { passive: true });
+
+                window.addEventListener('pointermove', (e) => {
+                    if (!arrastrando || this.estado === 'OCULTO') return;
+                    const dx = e.clientX - prevX;
+                    const dy = e.clientY - prevY;
+                    prevX = e.clientX;
+                    prevY = e.clientY;
+
+                    this.targetRotUsuarioY += dx * 0.009;
+                    this.targetRotUsuarioX = THREE.MathUtils.clamp(
+                        this.targetRotUsuarioX + dy * 0.007,
+                        -Math.PI * 0.46,
+                        Math.PI * 0.46
+                    );
+                }, { passive: true });
+
+                window.addEventListener('pointerup', () => { arrastrando = false; }, { passive: true });
+                window.addEventListener('pointercancel', () => { arrastrando = false; }, { passive: true });
+
+                // ============================================================
+                // ACTIVACIÓN EXCLUSIVA POR RASTREO DE CÁMARA (MINDAR)
+                // ============================================================
+                this.activarTarget = () => {
+                    this.rastreandoEnVivo = true;
+                    this.anclaObj.visible = true;
+
+                    if (this.mixer && this.actions.length > 0) {
+                        this.mixer.timeScale = window.ficha.velocidadAnimacion ?? 1.0;
+                        this.actions.forEach(a => {
+                            a.paused = false;
+                            a.play();
+                        });
+                    }
+
+                    if (this.estado === 'OCULTO' || this.estado === 'DESMATERIALIZANDO') {
+                        if (this.estado === 'OCULTO') this.progresoMat = 0.0;
+                        this.estado = 'MATERIALIZANDO';
+                        if (this.anilloEscaner) this.anilloEscaner.visible = true;
+                    } else if (this.estado === 'RETENCION') {
+                        this.estado = this.progresoMat < 1.0 ? 'MATERIALIZANDO' : 'ACTIVO';
+                    }
+
+                    if (statusPill) {
+                        statusPill.classList.remove('retencion');
+                        statusPill.classList.add('activo');
+                    }
+                    if (estadoUI) {
+                        estadoUI.textContent = "Conectado · Explorable 360°";
+                    }
+                    if (window.mostrarHintExploracionUI) window.mostrarHintExploracionUI();
+                };
+
+                this.perderTarget = () => {
+                    this.rastreandoEnVivo = false;
+
+                    if (this.estado !== 'OCULTO') {
+                        this.estado = 'RETENCION';
+                        this.tiempoPerdidaInicio = performance.now();
+                        if (statusPill) {
+                            statusPill.classList.remove('activo');
+                            statusPill.classList.add('retencion');
+                        }
+                        if (estadoUI) estadoUI.textContent = "Estabilizando...";
+                    }
+                };
+
+                targetEl.addEventListener('targetFound', () => this.activarTarget());
+                targetEl.addEventListener('targetLost', () => this.perderTarget());
+            },
+
+            ampliarFrustumCamara: function () {
+                const sceneEl = this.el.sceneEl;
+                if (!sceneEl || !sceneEl.camera) return;
+                const cam = sceneEl.camera;
+                const near = 0.05;
+                const far = 500000;
+                cam.near = near;
+                cam.far = far;
+
+                const p = cam.projectionMatrix && cam.projectionMatrix.elements;
+                if (p && p[0] !== 0) {
+                    p[10] = -(far + near) / (far - near);
+                    p[14] = -(2 * far * near) / (far - near);
+                    if (cam.projectionMatrixInverse) {
+                        cam.projectionMatrixInverse.copy(cam.projectionMatrix).invert();
+                    }
+                }
+            },
+
+            restaurarColoresOriginales: function () {
+                if (this.anilloEscaner) this.anilloEscaner.visible = false;
+                for (let i = 0; i < this.materialesAnimables.length; i++) {
+                    const mat = this.materialesAnimables[i];
+                    if (mat.emissive && mat.userData.origEmissive) {
+                        mat.emissive.copy(mat.userData.origEmissive);
+                        mat.emissiveIntensity = mat.userData.origEmissiveIntensity;
+                    }
+                }
+            },
+
+            actualizarEfectoMaterializacion: function (delta) {
+                const THREE = AFRAME.THREE;
+                if (this.estado === 'MATERIALIZANDO') {
+                    const dur = (window.ficha.duracionMaterializacionMs || 900) / 1000;
+                    this.progresoMat = Math.min(1.0, this.progresoMat + delta / dur);
+                    if (this.progresoMat >= 1.0) {
+                        this.estado = 'ACTIVO';
+                        this.restaurarColoresOriginales();
+                        return;
+                    }
+                } else if (this.estado === 'DESMATERIALIZANDO') {
+                    const dur = (window.ficha.duracionDesmaterializacionMs || 380) / 1000;
+                    this.progresoMat = Math.max(0.0, this.progresoMat - delta / dur);
+                    if (this.progresoMat <= 0.0) {
+                        this.estado = 'OCULTO';
+                        this.anclaObj.visible = false;
+                        this.poseInicializada = false;
+                        this.restaurarColoresOriginales();
+                        if (window.notificarPerdidaDefinitivaUI) window.notificarPerdidaDefinitivaUI();
+                        return;
+                    }
+                } else {
+                    return;
+                }
+
+                const t = this.progresoMat;
+                const ease = 1 - Math.pow(1 - t, 3);
+                const alturaLocal = THREE.MathUtils.lerp(this.minYLocal, this.maxYLocal, ease);
+
+                if (this.anilloEscaner) {
+                    this.anilloEscaner.visible = true;
+                    this.anilloEscaner.position.set(0, alturaLocal, 0);
+                    this.anilloEscaner.rotation.y += delta * 3.2;
+                }
+
+                const pulso = Math.sin(t * Math.PI) * 0.45;
+                for (let i = 0; i < this.materialesAnimables.length; i++) {
+                    const mat = this.materialesAnimables[i];
+                    if (mat.emissive && mat.userData.origEmissive) {
+                        const orig = mat.userData.origEmissive;
+                        mat.emissive.setRGB(
+                            orig.r + pulso * 0.05,
+                            orig.g + pulso * 0.65,
+                            orig.b + pulso * 0.85
+                        );
+                        mat.emissiveIntensity = mat.userData.origEmissiveIntensity + pulso;
+                    }
+                }
+            },
+
+            tick: function (time, timeDelta) {
+                this.ampliarFrustumCamara();
+                if (this.estado === 'OCULTO') return;
+
+                const rawDelta = Math.min(Math.max((timeDelta || 16.6) * 0.001, 0.001), 0.04);
+                this.smoothDelta += (rawDelta - this.smoothDelta) * 0.3;
+                const delta = this.smoothDelta;
+                this.relojPulso += delta;
+
+                // 1. Seguir el movimiento espacial del usuario respecto al sticker con tamaño fijo
+                if (this.rastreandoEnVivo && this.targetObj.visible) {
+                    const mat = this.targetObj.matrix;
+                    if (mat && mat.elements[15] !== 0) {
+                        mat.decompose(this._tPos, this._tQuat, this._tScale);
+                        if (this._tScale.lengthSq() > 0.000001) {
+                            if (!this.poseInicializada) {
+                                this.anclaObj.position.copy(this._tPos);
+                                this.anclaObj.quaternion.copy(this._tQuat);
+                                this.anclaObj.scale.copy(this._tScale);
+                                this.poseInicializada = true;
+                            } else {
+                                const k = window.ficha.suavizadoPose || 25.0;
+                                const alpha = 1.0 - Math.exp(-k * delta);
+                                this.anclaObj.position.lerp(this._tPos, alpha);
+                                this.anclaObj.quaternion.slerp(this._tQuat, alpha);
+                                this.anclaObj.scale.lerp(this._tScale, alpha);
+                            }
+                        }
+                    }
+                } else if (this.estado === 'RETENCION') {
+                    const transcurrido = performance.now() - this.tiempoPerdidaInicio;
+                    const maxRetencion = window.ficha.tiempoRetencionPerdidaMs || 5000;
+
+                    this.anclaObj.position.y += Math.sin(this.relojPulso * 2.5) * 0.00025;
+
+                    if (transcurrido >= maxRetencion) {
+                        this.estado = 'DESMATERIALIZANDO';
+                        if (this.anilloEscaner) this.anilloEscaner.visible = true;
+                    }
+                }
+
+                // 2. Actualizar materialización holográfica
+                let factorMat = 1.0;
+                if (this.estado === 'MATERIALIZANDO' || this.estado === 'DESMATERIALIZANDO') {
+                    this.actualizarEfectoMaterializacion(delta);
+                    const t = this.progresoMat;
+                    factorMat = Math.max(0.001, 1 - Math.pow(1 - t, 3));
+                }
+
+                // 3. Interpolar suavemente la rotación táctil con el dedo (sin zoom)
+                const smoothInteract = 1.0 - Math.exp(-16.0 * delta);
+                this.rotUsuarioY += (this.targetRotUsuarioY - this.rotUsuarioY) * smoothInteract;
+                this.rotUsuarioX += (this.targetRotUsuarioX - this.rotUsuarioX) * smoothInteract;
+
+                // 4. Actualizar animación del GLB + rotación táctil del usuario
+                if (this.mixer) {
+                    this.mixer.update(delta);
+                    this.grupoExploracion.rotation.set(this.rotUsuarioX, this.rotUsuarioY, 0);
+                } else if (this.giroRespaldo) {
+                    const vel = window.ficha.velocidadGiroRespaldo ?? 0.95;
+                    this.anguloGiroLento += delta * vel;
+                    this.grupoExploracion.rotation.set(
+                        this.rotUsuarioX,
+                        this.anguloGiroLento + this.rotUsuarioY,
+                        0
+                    );
+                }
+
+                this.grupoExploracion.scale.setScalar(factorMat);
+            }
+        });
+    </script>
+</head>
+
+<body>
+
+    <!-- VIDEO BASE DE CÁMARA DIRECTA -->
+    <video id="videoCamaraBase" autoplay muted playsinline webkit-playsinline></video>
+
+    <!-- BOTÓN DE DESBLOQUEO (solo aparece si el navegador bloqueó el auto-inicio de cámara) -->
+    <button id="btnPermisoCamara" type="button">Activar Cámara AR</button>
+
+    <div class="spatial-vignette"></div>
+    <div id="flashPantalla"></div>
+
+    <!-- BARRA SUPERIOR MINIMALISTA: SOLO ESTADO DE ESCANEO E INSTAGRAM -->
+    <div class="top-bar">
+        <div class="status-pill" id="statusPill">
+            <span class="status-dot"></span>
+            <span id="estadoCarga">Listo para escanear</span>
+        </div>
+
+        <a id="btnInstagramTop" class="btn-ig-top" href="https://www.instagram.com/asteroidae9999/?hl=en" target="_blank" rel="noopener noreferrer" aria-label="Instagram @asteroidae9999">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="2" y="2" width="20" height="20" rx="5" ry="5"></rect>
+                <path d="M16 11.37A4 4 0 1 1 12.63 8 4 4 0 0 1 16 11.37z"></path>
+                <line x1="17.5" y1="6.5" x2="17.51" y2="6.5"></line>
+            </svg>
+            <span>@asteroidae9999</span>
+        </a>
+    </div>
+
+    <!-- GUÍA DE ESCANEO -->
+    <div id="ui-escaneo">
+        <div class="marco-escaner" id="marcoEscaner">
+            <div class="linea-escaner"></div>
+        </div>
+    </div>
+
+    <!-- PÍLDORA SUTIL DE GESTOS 360° -->
+    <div id="hintExploracion">Arrastra para girar 360° · Muévete para explorar · Doble toque centra</div>
+
+    <!-- DOCK DE CAPTURA FUTURISTA SEMITRANSPARENTE CON ICONOS ABSTRACTOS -->
+    <div class="contenedor-controles">
+        <div id="badgeTiempo">
+            <span class="punto-parpadeo"></span>
+            <span id="textoTiempo">00:00</span>
+        </div>
+
+        <div class="dock-captura">
+            <!-- Botón Abstracto de Fotografía (Obturador de Rombo y Retícula Focal) -->
+            <button class="btn-abstract" id="btnFoto" type="button" aria-label="Capturar fotografía AR">
+                <svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+                    <circle cx="16" cy="16" r="11" stroke-opacity="0.38" stroke-dasharray="4 3"></circle>
+                    <polygon points="16,6.5 25.5,16 16,25.5 6.5,16" stroke="var(--accent-cyan)" stroke-opacity="0.88"></polygon>
+                    <circle cx="16" cy="16" r="2.6" fill="currentColor" stroke="none"></circle>
+                </svg>
+            </button>
+
+            <div class="dock-divider" aria-hidden="true"></div>
+
+            <!-- Botón Abstracto de Video (Núcleo Orbital Concéntrico) -->
+            <button class="btn-abstract" id="btnVideo" type="button" aria-label="Grabar secuencia de video AR">
+                <svg viewBox="0 0 32 32" fill="none">
+                    <circle class="anillo-pulso" cx="16" cy="16" r="11" stroke="currentColor" stroke-opacity="0.38" stroke-width="1.3" stroke-dasharray="10 5"></circle>
+                    <circle cx="16" cy="16" r="7.5" stroke="var(--accent-magenta)" stroke-opacity="0.72" stroke-width="1.2"></circle>
+                    <circle class="nucleo-orbital" cx="16" cy="16" r="4.2"></circle>
+                    <rect class="stop-glyph" x="11.5" y="11.5" width="9" height="9" rx="2.2"></rect>
+                </svg>
+            </button>
+        </div>
+    </div>
+
+    <!-- MODAL DE VISTA PREVIA MULTIMEDIA -->
+    <div id="modalPreview">
+        <div class="tarjeta-preview">
+            <div class="cabecera-preview">
+                <span id="tituloPreview">Captura lista</span>
+                <span id="pesoArchivo">0 KB</span>
+            </div>
+            <div class="contenedor-media" id="contenedorMedia"></div>
+            <div class="acciones-preview">
+                <button class="btn-modal" id="btnCerrarPreview" type="button">✕</button>
+                <button class="btn-modal" id="btnCompartir" type="button">Compartir</button>
+                <button class="btn-modal" id="btnDescargar" type="button">Guardar</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- ===================================================== -->
+    <!-- ESCENA AR                                             -->
+    <!-- ===================================================== -->
+    <a-scene
+        id="escenaAR"
+        compositor-ar
+        loading-screen="enabled: false"
+        mindar-image="imageTargetSrc: ./targets/foto_enmarcada.mind; autoStart: true; uiLoading: no; uiError: no; uiScanning: no; filterMinCF: 0.001; filterBeta: 0.01; warmupTolerance: 1; missTolerance: 10;"
+        color-space="sRGB"
+        renderer="colorManagement: true; antialias: true; alpha: true; preserveDrawingBuffer: true; powerPreference: high-performance;"
+        vr-mode-ui="enabled: false"
+        device-orientation-permission-ui="enabled: false">
+
+        <a-light type="hemisphere" color="#ffffff" groundColor="#4a4a52" intensity="1.05"></a-light>
+        <a-light type="ambient" color="#ffffff" intensity="1.15"></a-light>
+        <a-light type="directional" color="#ffffff" intensity="2.0" position="1.5 2.5 2"></a-light>
+        <a-light type="directional" color="#e0f2fe" intensity="0.95" position="-1.5 -1 1.2"></a-light>
+
+        <a-camera position="0 0 0" look-controls="enabled: false" near="0.05" far="500000"></a-camera>
+
+        <a-entity mindar-image-target="targetIndex: 0" id="objetivoAR"></a-entity>
+
+        <a-entity id="anclaEstableAR">
+            <a-entity
+                id="entidadModelo"
+                position="0 0 0"
+                rotation="0 0 0"
+                modelo-cyberpunk-ar>
+            </a-entity>
+        </a-entity>
+
+    </a-scene>
+
+    <!-- ===================================================== -->
+    <!-- LÓGICA DE ARRANQUE DE CÁMARA, INTERFAZ Y CAPTURA      -->
+    <!-- ===================================================== -->
+    <script>
+        document.addEventListener("DOMContentLoaded", () => {
+            const escenaEl = document.getElementById("escenaAR");
+            const btnPermisoCamara = document.getElementById("btnPermisoCamara");
+            const entidadModelo = document.getElementById("entidadModelo");
+
+            function arrancarCamaraAhora() {
+                if (window.solicitarStreamCamaraSeguro) {
+                    window.solicitarStreamCamaraSeguro().then((stream) => {
+                        window.vincularStreamAVideos(stream);
+                    }).catch((err) => {
+                        console.warn("[Cámara AR] Esperando interacción del usuario:", err);
+                        btnPermisoCamara.style.display = "inline-flex";
+                    });
+                }
+            }
+
+            arrancarCamaraAhora();
+
+            btnPermisoCamara.addEventListener("click", () => {
+                btnPermisoCamara.style.display = "none";
+                arrancarCamaraAhora();
+            });
+
+            const observerVideos = new MutationObserver(() => {
+                if (window.__streamCamaraAR) {
+                    window.vincularStreamAVideos(window.__streamCamaraAR);
+                }
+            });
+            observerVideos.observe(document.body, { childList: true });
+
+            if (window.ficha.instagramUrl) {
+                document.getElementById("btnInstagramTop").href = window.ficha.instagramUrl;
+            }
+
+            if (window.ficha.rotacionInicial) {
+                entidadModelo.setAttribute("rotation", window.ficha.rotacionInicial);
+            }
+
+            function aplicarViewerPixelRatio() {
+                const renderer = escenaEl && escenaEl.renderer;
+                if (!renderer || typeof renderer.setPixelRatio !== 'function') return;
+                const dpr = window.devicePixelRatio || 1;
+                const target = Math.min(dpr, window.ficha.viewerPixelRatioMax || 1.5);
+                renderer.setPixelRatio(target);
+            }
+
+            if (escenaEl.hasLoaded) {
+                aplicarViewerPixelRatio();
+            } else {
+                escenaEl.addEventListener('loaded', aplicarViewerPixelRatio);
+            }
+
+            // Detección visual del sticker en cámara
+            const objetivoAR = document.getElementById("objetivoAR");
+            const uiEscaneo = document.getElementById("ui-escaneo");
+            const marcoEscaner = document.getElementById("marcoEscaner");
+            const estadoCarga = document.getElementById("estadoCarga");
+            const statusPill = document.getElementById("statusPill");
+            const hintExploracion = document.getElementById("hintExploracion");
+
+            let timeoutOcultarUI = null;
+            let timeoutHint = null;
+
+            window.mostrarHintExploracionUI = () => {
+                clearTimeout(timeoutHint);
+                hintExploracion.classList.add("visible");
+                timeoutHint = setTimeout(() => {
+                    hintExploracion.classList.remove("visible");
+                }, 4200);
+            };
+
+            objetivoAR.addEventListener("targetFound", () => {
+                clearTimeout(timeoutOcultarUI);
+                marcoEscaner.classList.add("detectado");
+                if (navigator.vibrate) { try { navigator.vibrate(20); } catch (e) {} }
+
+                timeoutOcultarUI = setTimeout(() => {
+                    uiEscaneo.style.opacity = "0";
+                }, 320);
+            });
+
+            window.notificarPerdidaDefinitivaUI = () => {
+                clearTimeout(timeoutOcultarUI);
+                uiEscaneo.style.opacity = "1";
+                marcoEscaner.classList.remove("detectado");
+                hintExploracion.classList.remove("visible");
+                statusPill.classList.remove("activo", "retencion");
+                estadoCarga.textContent = "Listo para escanear";
+            };
+
+            // Captura de FOTO
+            const btnFoto = document.getElementById("btnFoto");
+            const flashPantalla = document.getElementById("flashPantalla");
+
+            function invalidarRectsCompositor() {
+                const comp = escenaEl.components["compositor-ar"];
+                if (comp && typeof comp.invalidarRects === "function") comp.invalidarRects();
+            }
+
+            btnFoto.addEventListener("click", async () => {
+                if (window.capturadorAR.grabandoVideo) return;
+
+                flashPantalla.style.opacity = "0.75";
+                setTimeout(() => { flashPantalla.style.opacity = "0"; }, 180);
+
+                invalidarRectsCompositor();
+                window.capturadorAR.solicitarFoto = true;
+            });
+
+            // Grabación de VIDEO HD
+            const btnVideo = document.getElementById("btnVideo");
+            const badgeTiempo = document.getElementById("badgeTiempo");
+            const textoTiempo = document.getElementById("textoTiempo");
+
+            let mediaRecorder = null;
+            let fragmentosVideo = [];
+            let intervaloTiempo = null;
+            let segundosGrabados = 0;
+
+            function obtenerMimeTypeOptimizado() {
+                const tipos = [
+                    "video/mp4;codecs=avc1.42E01E",
+                    "video/mp4",
+                    "video/webm;codecs=vp9",
+                    "video/webm;codecs=vp8",
+                    "video/webm"
+                ];
+                if (!window.MediaRecorder) return "";
+                for (const t of tipos) {
+                    if (MediaRecorder.isTypeSupported(t)) return t;
+                }
+                return "";
+            }
+
+            async function iniciarGrabacion() {
+                const compCanvas = window.capturadorAR.canvasCompuesto;
+                const vw = window.innerWidth || 720;
+                const vh = window.innerHeight || 960;
+                const target = calcularResolucionCaptura(vw, vh, 'video');
+                compCanvas.width = target.w;
+                compCanvas.height = target.h;
+
+                invalidarRectsCompositor();
+
+                window.capturadorAR.solicitarFoto = false;
+                window.capturadorAR.grabandoVideo = true;
+
+                const comp = escenaEl.components["compositor-ar"];
+                if (comp) comp.dibujarFrame();
+
+                fragmentosVideo = [];
+
+                const stream = compCanvas.captureStream(window.ficha.fpsVideo || 30);
+                const mimeType = obtenerMimeTypeOptimizado();
+
+                const opciones = {
+                    videoBitsPerSecond: window.ficha.bitrateVideo || 10000000
+                };
+                if (mimeType) opciones.mimeType = mimeType;
+
+                try {
+                    mediaRecorder = new MediaRecorder(stream, opciones);
+                } catch (e) {
+                    mediaRecorder = new MediaRecorder(stream);
+                }
+
+                mediaRecorder.ondataavailable = (e) => {
+                    if (e.data && e.data.size > 0) fragmentosVideo.push(e.data);
+                };
+
+                mediaRecorder.onstop = () => {
+                    const tipoFinal = (mediaRecorder && mediaRecorder.mimeType) ? mediaRecorder.mimeType : "video/mp4";
+                    const blob = new Blob(fragmentosVideo, { type: tipoFinal });
+                    if (blob.size > 0 && window.mostrarVistaPreviaArchivo) {
+                        window.mostrarVistaPreviaArchivo(blob, "video");
+                    }
+                };
+
+                mediaRecorder.start(250);
+                btnVideo.classList.add("grabando");
+                badgeTiempo.classList.add("activo");
+                segundosGrabados = 0;
+                textoTiempo.textContent = "00:00";
+
+                intervaloTiempo = setInterval(() => {
+                    segundosGrabados++;
+                    const min = String(Math.floor(segundosGrabados / 60)).padStart(2, "0");
+                    const seg = String(segundosGrabados % 60).padStart(2, "0");
+                    textoTiempo.textContent = `${min}:${seg}`;
+
+                    if (window.ficha.maxDuracionVideoSeg && segundosGrabados >= window.ficha.maxDuracionVideoSeg) {
+                        detenerGrabacion();
+                    }
+                }, 1000);
+            }
+
+            function detenerGrabacion() {
+                window.capturadorAR.grabandoVideo = false;
+                clearInterval(intervaloTiempo);
+                btnVideo.classList.remove("grabando");
+                badgeTiempo.classList.remove("activo");
+
+                if (mediaRecorder && mediaRecorder.state !== "inactive") {
+                    try { mediaRecorder.requestData(); } catch (e) {}
+                    setTimeout(() => {
+                        if (mediaRecorder && mediaRecorder.state !== "inactive") {
+                            mediaRecorder.stop();
+                        }
+                    }, 120);
+                }
+            }
+
+            btnVideo.addEventListener("click", () => {
+                if (!window.capturadorAR.grabandoVideo) {
+                    iniciarGrabacion().catch(err => {
+                        console.error("[video] Error al iniciar grabación:", err);
+                        window.capturadorAR.grabandoVideo = false;
+                        btnVideo.classList.remove("grabando");
+                        badgeTiempo.classList.remove("activo");
+                        clearInterval(intervaloTiempo);
+                    });
+                } else {
+                    detenerGrabacion();
+                }
+            });
+
+            // Modal de vista previa
+            const modalPreview = document.getElementById("modalPreview");
+            const contenedorMedia = document.getElementById("contenedorMedia");
+            const pesoArchivo = document.getElementById("pesoArchivo");
+            const tituloPreview = document.getElementById("tituloPreview");
+            const btnCerrarPreview = document.getElementById("btnCerrarPreview");
+            const btnCompartir = document.getElementById("btnCompartir");
+            const btnDescargar = document.getElementById("btnDescargar");
+
+            let urlArchivoActual = null;
+            let archivoActualObj = null;
+            let nombreArchivoActual = "";
+
+            window.mostrarVistaPreviaArchivo = (blob, tipo) => {
+                if (urlArchivoActual) {
+                    try { URL.revokeObjectURL(urlArchivoActual); } catch (e) {}
+                }
+
+                urlArchivoActual = URL.createObjectURL(blob);
+                contenedorMedia.innerHTML = "";
+
+                const kb = blob.size / 1024;
+                pesoArchivo.textContent = kb < 1024
+                    ? `${Math.max(1, Math.round(kb))} KB`
+                    : `${(kb / 1024).toFixed(2)} MB`;
+
+                const timestamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
+
+                if (tipo === "foto") {
+                    tituloPreview.textContent = "Fotografía AR";
+                    nombreArchivoActual = `torimask-ar-${timestamp}.jpg`;
+                    archivoActualObj = new File([blob], nombreArchivoActual, { type: "image/jpeg" });
+
+                    const img = document.createElement("img");
+                    img.src = urlArchivoActual;
+                    contenedorMedia.appendChild(img);
+                } else {
+                    tituloPreview.textContent = "Video AR";
+                    const esMp4 = blob.type && blob.type.includes("mp4");
+                    const ext = esMp4 ? "mp4" : "webm";
+                    const mimeLimpio = esMp4 ? "video/mp4" : "video/webm";
+                    nombreArchivoActual = `torimask-ar-${timestamp}.${ext}`;
+                    archivoActualObj = new File([blob], nombreArchivoActual, { type: mimeLimpio });
+
+                    const vid = document.createElement("video");
+                    vid.src = urlArchivoActual;
+                    vid.controls = true;
+                    vid.autoplay = true;
+                    vid.loop = true;
+                    vid.muted = true;
+                    vid.playsInline = true;
+                    contenedorMedia.appendChild(vid);
+                }
+
+                if (navigator.canShare && archivoActualObj && navigator.canShare({ files: [archivoActualObj] })) {
+                    btnCompartir.style.display = "flex";
+                } else {
+                    btnCompartir.style.display = "none";
+                }
+
+                modalPreview.classList.add("activo");
+            };
+
+            btnCerrarPreview.addEventListener("click", () => {
+                modalPreview.classList.remove("activo");
+                contenedorMedia.innerHTML = "";
+            });
+
+            btnCompartir.addEventListener("click", async () => {
+                if (!archivoActualObj) return;
+                try {
+                    await navigator.share({
+                        files: [archivoActualObj],
+                        title: window.ficha.titulo
+                    });
+                } catch (e) {
+                    console.log("Compartir cancelado:", e);
+                }
+            });
+
+            btnDescargar.addEventListener("click", () => {
+                if (!urlArchivoActual) return;
+                const a = document.createElement("a");
+                a.style.display = "none";
+                a.href = urlArchivoActual;
+                a.download = nombreArchivoActual;
+                document.body.appendChild(a);
+                a.click();
+                setTimeout(() => document.body.removeChild(a), 200);
+            });
+        });
+    </script>
+
+</body>
+</html>
