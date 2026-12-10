@@ -17,8 +17,9 @@
             instagramUrl: "https://www.instagram.com/asteroidae9999/?hl=en",
             titulo: "Guerrero Demonio",
 
-            // Tamaño único fijo: triple del tamaño base (1.85 x 3 = 5.55)
-            escala: 5.55,
+            // Tamaño del modelo medido en "anchos del cuadro" (1.0 = tan ancho como el cuadro).
+            // Antes era 5.55: el modelo medía 5.5 veces el cuadro y la cámara quedaba DENTRO de él.
+            escala: 1.5,
             rotacionInicial: "0 0 0",
 
             // ===== Velocidad de Animación Fluida (60 FPS) =====
@@ -911,6 +912,7 @@
             init: function () {
                 const THREE = AFRAME.THREE;
                 this.mixer = null;
+                this.modeloListo = false;
                 this.actions = [];
                 this.giroRespaldo = false;
                 this.contenedor = null;
@@ -1101,6 +1103,7 @@
                     this.contenedor = root;
                     this.giroRespaldo = true;
 
+                    this.modeloListo = true;
                     if (estadoUI) estadoUI.textContent = "Listo para escanear";
                 };
 
@@ -1116,6 +1119,7 @@
                         loader.setDRACOLoader(dracoLoader);
                     }
 
+                    if (estadoUI) estadoUI.textContent = "Cargando modelo…";
                     const modelUrl = await obtenerUrlConCache(window.ficha.modelo);
 
                     loader.load(
@@ -1240,12 +1244,20 @@
                             el.setObject3D('mesh', this.grupoExploracion);
                             this.contenedor = pivotGroup;
 
-                            if (estadoUI && this.estado === 'OCULTO') {
-                                estadoUI.textContent = "Listo para escanear";
+                            this.modeloListo = true;
+                            if (estadoUI) {
+                                estadoUI.textContent = (this.estado === 'OCULTO')
+                                    ? "Listo para escanear"
+                                    : "Anclado · Camina para explorar";
                             }
                         },
-                        undefined,
-                        () => {
+                        (xhr) => {
+                            if (estadoUI && xhr && xhr.total) {
+                                estadoUI.textContent = "Cargando modelo " + Math.round((xhr.loaded / xhr.total) * 100) + "%";
+                            }
+                        },
+                        (err) => {
+                            console.error("[AR] No se pudo cargar el GLB:", err);
                             construirModeloRespaldoProcedural();
                         }
                     );
@@ -1388,7 +1400,9 @@
                         statusPill.classList.add('activo');
                     }
                     if (estadoUI) {
-                        estadoUI.textContent = "Anclado · Camina para explorar";
+                        estadoUI.textContent = this.modeloListo
+                            ? "Anclado · Camina para explorar"
+                            : "Cuadro detectado · el modelo aún se está cargando…";
                     }
                     if (window.mostrarHintExploracionUI) window.mostrarHintExploracionUI(this.giroNecesitaPermiso);
                 };
@@ -1596,7 +1610,7 @@
     <div class="top-bar">
         <div class="status-pill" id="statusPill">
             <span class="status-dot"></span>
-            <span id="estadoCarga">Listo para escanear</span>
+            <span id="estadoCarga">Cargando modelo…</span>
         </div>
 
         <a id="btnInstagramTop" class="btn-ig-top" href="https://www.instagram.com/asteroidae9999/?hl=en" target="_blank" rel="noopener noreferrer" aria-label="Instagram @asteroidae9999">
